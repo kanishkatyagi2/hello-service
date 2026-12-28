@@ -46,7 +46,7 @@ jobs:
             --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
             --label org.opencontainers.image.revision=${{ github.sha }} \
             -t $IMAGE:${{ github.sha }} .
-      
+
       - name: Smoke test image
         run: |
           docker run -d --name smoke -p 3000:3000 $IMAGE:${{ github.sha }}
@@ -67,6 +67,7 @@ jobs:
           echo "No healthy response after 30s. Container logs:"
           docker logs smoke
           exit 1
+
       - name: Scan image with Trivy
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
         with:
@@ -85,3 +86,57 @@ jobs:
       - name: Push image to GHCR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: docker push $IMAGE:${{ github.sha }}
+
+  bump-gitops:
+    needs: ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: gitops-bump
+      cancel-in-progress: false
+
+    steps:
+      - name: Create GitHub App token (idp-gitops only)
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.GITOPS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: idp-gitops
+          permission-contents: write
+
+      - name: Checkout idp-gitops
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ github.repository_owner }}/idp-gitops
+          ref: main
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Set image tag to this commit
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          f=services/hello-service/values.yaml
+          test "$(grep -c '^  tag: ' "$f")" = "1"
+          sed -i "s/^  tag: .*/  tag: ${SHA}/" "$f"
+          grep -n '^  tag: ' "$f"
+
+      - name: Commit and push
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet; then
+            echo "Tag already ${SHA}; nothing to commit"
+            exit 0
+          fi
+          git config user.name "hello-service-ci"
+          git config user.email "hello-service-ci@users.noreply.github.com"
+          git add services/hello-service/values.yaml
+          git commit -m "chore(hello-service): deploy ${SHA::7} (hello-service@${SHA})"
+          git pull --rebase origin main
+          git push origin HEAD:main
